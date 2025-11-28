@@ -1,0 +1,201 @@
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { ethers } from 'https://esm.sh/ethers@6.7.0'
+
+// ------------------------------------------------------------------
+// Configuration
+// ------------------------------------------------------------------
+const RPC_URL = 'https://mainnet.base.org';
+// 你的合约地址
+const CONTRACT_ADDRESS = '0x1B3EfC10836a6b6f14c16f6D1Edd15d46Dcf595e'; 
+const USDC_ADDRESS = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
+
+// 支持的代币列表 (Base Mainnet)
+const TOKENS: Record<string, string> = {
+  'WETH': '0x4200000000000000000000000000000000000006',
+  'WBTC': '0x0555E30da8f98308EdB960aa94C0Db47230d2B9c', // 使用 cbBTC 或 WBTC (此处为 WBTC 示例)
+  'DAI': '0x50c5725949A6F0c72E6C4a641F24049A917DB0Cb',
+  'USDbC': '0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA',
+};
+
+// ------------------------------------------------------------------
+// ABIs (已修正，匹配你的合约)
+// ------------------------------------------------------------------
+const CONTRACT_ABI = [
+  // 必须匹配 Solidity: executeSwap(user, amountIn, minAmountOut, routes[], deadline)
+  "function executeSwap(address user, uint256 amountIn, uint256 amountOutMin, tuple(address from, address to, bool stable)[] routes, uint256 deadline) external",
+];
+
+const ERC20_ABI = [
+  "function balanceOf(address owner) view returns (uint256)",
+  "function allowance(address owner, address spender) view returns (uint256)",
+  "function decimals() view returns (uint8)"
+];
+
+// ------------------------------------------------------------------
+// Main Edge Function
+// ------------------------------------------------------------------
+Deno.serve(async (req) => {
+  try {
+    console.log("Starting DCA Execution Job...");
+
+    // 1. Setup Supabase Client & Ethers Wallet
+    const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
+    const supabaseKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
+    const adminPrivateKey = Deno.env.get('ADMIN_PRIVATE_KEY')!;
+
+    if (!supabaseUrl || !supabaseKey || !adminPrivateKey) {
+      throw new Error("Missing environment variables.");
+    }
+
+    const supabase = createClient(supabaseUrl, supabaseKey);
+    const provider = new ethers.JsonRpcProvider(RPC_URL);
+    const wallet = new ethers.Wallet(adminPrivateKey, provider);
+    
+    // Connect to contracts
+    const dcaContract = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, wallet);
+    const usdcContract = new ethers.Contract(USDC_ADDRESS, ERC20_ABI, provider);
+
+    // 2. Batching: Fetch active strategies due for execution
+    const { data: strategies, error: fetchError } = await supabase
+      .from('strategies')
+      .select('*')
+      .eq('status', 'active')
+      .lte('next_run_time', new Date().toISOString())
+      .limit(20);
+
+    if (fetchError) throw fetchError;
+    
+    if (!strategies || strategies.length === 0) {
+      console.log("No strategies to execute.");
+      return new Response(JSON.stringify({ message: 'No strategies to run' }), { 
+        headers: { 'Content-Type': 'application/json' } 
+      });
+    }
+
+    console.log(`Found ${strategies.length} strategies to process.`);
+    const results = [];
+
+    // 3. Processing Loop
+    for (const strategy of strategies) {
+      const resultLog = { id: strategy.id, status: 'pending', error: null, tx: null };
+      
+      try {
+        console.log(`Processing Strategy ID: ${strategy.id}, User: ${strategy.user_address}`);
+
+        // Parse Token Pair (e.g., 'USDC-WETH')
+        const [sourceSymbol, targetSymbol] = strategy.token_pair.split('-');
+        const tokenOutAddress = TOKENS[targetSymbol];
+        
+        if (!tokenOutAddress) {
+          throw new Error(`Unknown target token: ${targetSymbol}`);
+        }
+
+        // A. Fetch Price (CoinGecko)
+        const cgIdMap: Record<string, string> = { 'WETH': 'ethereum', 'WBTC': 'bitcoin', 'DAI': 'dai', 'USDbC': 'usd-coin' };
+        const cgId = cgIdMap[targetSymbol] || 'ethereum'; 
+        
+        const priceRes = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${cgId}&vs_currencies=usd`);
+        const priceData = await priceRes.json();
+        const priceUsd = priceData[cgId]?.usd;
+
+        if (!priceUsd) throw new Error("Failed to fetch price.");
+
+        // B. Pre-check: User Balance & Allowance
+        // strategy.target_value is number (e.g. 100). USDC has 6 decimals.
+        const amountIn = ethers.parseUnits(strategy.target_value.toString(), 6);
+        
+        const [userBalance, userAllowance] = await Promise.all([
+          usdcContract.balanceOf(strategy.user_address),
+          usdcContract.allowance(strategy.user_address, CONTRACT_ADDRESS)
+        ]);
+
+        if (userBalance < amountIn) {
+          throw new Error("Insufficient USDC balance");
+        }
+        if (userAllowance < amountIn) {
+          throw new Error("Insufficient Allowance");
+        }
+
+        // C. Calculate Min Amount Out (0.5% Slippage)
+        const expectedOutTokenAmount = strategy.target_value / priceUsd;
+        const decimalsOut = 18; // WETH/DAI are 18. Adjust if needed.
+        const minAmountOut = ethers.parseUnits((expectedOutTokenAmount * 0.995).toFixed(decimalsOut), decimalsOut);
+
+        // D. Routing Logic (构建 Route 结构体)
+        // 目标是 WETH/WBTC -> stable = false
+        // 目标是 USDbC/DAI -> stable = true
+        const stablePairs = ['USDbC', 'DAI'];
+        const isStable = stablePairs.includes(targetSymbol);
+
+        // 构建符合 Solidity 合约要求的 routes 数组
+        const routes = [{
+            from: USDC_ADDRESS,
+            to: tokenOutAddress,
+            stable: isStable
+        }];
+
+        // E. Execute Swap
+        const deadline = Math.floor(Date.now() / 1000) + (20 * 60); // +20 mins
+
+        console.log(`Sending TX... AmountIn: ${strategy.target_value} USDC`);
+        
+        // 调用合约: executeSwap(user, amountIn, minAmountOut, routes, deadline)
+        const tx = await dcaContract.executeSwap(
+          strategy.user_address,
+          amountIn,
+          minAmountOut,
+          routes, // 传入数组
+          deadline
+        );
+
+        console.log(`TX Sent: ${tx.hash}`);
+        const receipt = await tx.wait(); 
+
+        // F. Logging Success
+        const nextRun = new Date();
+        nextRun.setMinutes(nextRun.getMinutes() + strategy.frequency_minutes);
+
+        await supabase.from('execution_logs').insert({
+          strategy_id: strategy.id,
+          tx_hash: receipt.hash,
+          usdc_spent: strategy.target_value,
+          tokens_received: parseFloat(ethers.formatUnits(minAmountOut, decimalsOut)),
+          price_at_execution: priceUsd,
+          executed_at: new Date().toISOString()
+        });
+
+        await supabase.from('strategies').update({
+          next_run_time: nextRun.toISOString(),
+          total_invested_usdc: strategy.total_invested_usdc + strategy.target_value,
+          last_error: null, 
+          status: 'active'
+        }).eq('id', strategy.id);
+
+        resultLog.status = 'success';
+        resultLog.tx = receipt.hash;
+
+      } catch (err: any) {
+        console.error(`Failed strategy ${strategy.id}: `, err.message);
+        
+        resultLog.status = 'failed';
+        resultLog.error = err.message;
+
+        await supabase.from('strategies').update({
+          last_error: err.message ? err.message.slice(0, 255) : 'Unknown error',
+        }).eq('id', strategy.id);
+      }
+      results.push(resultLog);
+    }
+
+    return new Response(JSON.stringify(results), { 
+      headers: { 'Content-Type': 'application/json' } 
+    });
+
+  } catch (err: any) {
+    console.error("Critical Job Error:", err);
+    return new Response(JSON.stringify({ error: err.message }), { 
+      status: 500, 
+      headers: { 'Content-Type': 'application/json' } 
+    });
+  }
+});
